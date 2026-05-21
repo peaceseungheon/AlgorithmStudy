@@ -1,0 +1,1381 @@
+openapi: 3.1.0
+info:
+  title: AlgoStudy API
+  version: 1.0.0
+  description: |
+    AlgoStudy MVP REST API (단일 사용자 알고리즘 학습 도구).
+
+    ## 공통 규약
+    - 모든 응답은 envelope: 성공 `{ success: true, data, meta? }` / 실패 `{ success: false, error }`.
+    - 비동기 작업(채점, AI 호출)은 `202 Accepted` + `{ jobId, ... }`. 클라이언트는 `GET /jobs/{jobId}` 폴링.
+    - 인증: JWT `HttpOnly Secure SameSite=Lax` 쿠키. 모든 보호 엔드포인트 필수.
+    - 페이지네이션: `?page=0&size=20&sort=field,asc|desc`.
+    - hidden 테스트케이스는 **어떤 응답에도 노출하지 않는다**.
+    - 모든 시각은 ISO 8601 UTC (`Z` 접미사). 사용자 표시 timezone은 클라이언트가 변환(서버는 `Asia/Seoul` 기준 계산).
+  contact:
+    name: backend-architect
+  license:
+    name: Proprietary
+servers:
+  - url: https://algostudy.local/api
+    description: 운영 환경 (Caddy + Spring Boot)
+  - url: http://localhost:8080/api
+    description: 개발 환경
+tags:
+  - name: Auth
+    description: 인증 (단일 사용자 + JWT/Refresh)
+  - name: Me
+    description: 현재 로그인 사용자 정보
+  - name: Problems
+    description: 문제 CRUD 및 AI 생성 (F1, F5)
+  - name: Tags
+    description: 알고리즘 태그
+  - name: Attempts
+    description: 풀이 제출 및 채점 (F2, F3)
+  - name: AI
+    description: AI 코드 리뷰 / 힌트 / 예산 (F4, F9, §5.2 비용 가드)
+  - name: Review
+    description: FSRS 복습 큐 및 카드 평가 (F6)
+  - name: Dashboard
+    description: 데일리 대시보드 집계 (F7)
+  - name: Jobs
+    description: 비동기 작업 결과 폴링
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+paths:
+  # ====================== Auth ======================
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: 로그인 (단일 사용자)
+      description: |
+        Email/Password 검증 후 Access(15분) + Refresh(7일) 쿠키 발급. 본문은 `{ user }`.
+        실패 5회 시 15분 차단 (Rate limit: 분당 5회).
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+                password: { type: string, minLength: 8, maxLength: 200 }
+      responses:
+        '200':
+          description: 로그인 성공
+          headers:
+            Set-Cookie:
+              description: access_token + refresh_token 쿠키 2개
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginSuccess'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401':
+          description: 이메일/비밀번호 불일치
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              examples:
+                invalid:
+                  value: { success: false, error: { code: AUTH_INVALID_CREDENTIALS, message: "이메일 또는 비밀번호가 올바르지 않습니다" } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: 토큰 갱신 (Refresh 회전)
+      description: |
+        Refresh Token 쿠키를 검증하고, 새 Access + 새 Refresh를 발급한다(회전).
+        이전 Refresh는 폐기되어 재사용 시 401 + AUTH_REFRESH_INVALID.
+      operationId: refreshToken
+      security:
+        - refreshCookie: []
+      responses:
+        '200':
+          description: 갱신 성공
+          headers:
+            Set-Cookie:
+              description: 새 access_token + 새 refresh_token
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          refreshedAt: { type: string, format: date-time }
+        '401':
+          description: Refresh 무효 또는 만료
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: 로그아웃 (현재 Refresh 폐기)
+      operationId: logout
+      responses:
+        '204':
+          description: 성공
+          headers:
+            Set-Cookie:
+              description: 쿠키 만료 헤더
+              schema: { type: string }
+
+  # ====================== Me ======================
+  /me:
+    get:
+      tags: [Me]
+      summary: 현재 사용자 프로필
+      operationId: getMe
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/UserProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ====================== Problems ======================
+  /problems:
+    get:
+      tags: [Problems]
+      summary: 문제 목록 조회
+      description: 필터·검색·페이지네이션. hidden 테스트케이스는 절대 응답에 포함하지 않는다.
+      operationId: listProblems
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/Sort'
+        - in: query
+          name: difficulty
+          schema: { $ref: '#/components/schemas/Difficulty' }
+        - in: query
+          name: tag
+          schema: { type: string, description: 태그 slug (예 'dp'). 다중 = `tag=dp&tag=graph` }
+          style: form
+          explode: true
+        - in: query
+          name: source
+          schema: { $ref: '#/components/schemas/ProblemSource' }
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 100, description: 제목 부분 검색 }
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProblemSummary' }
+                      meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+    post:
+      tags: [Problems]
+      summary: 수동 문제 등록 (또는 AI 생성 프리뷰 승인 후 등록)
+      description: |
+        - `source=MANUAL`: 사용자가 직접 작성한 문제.
+        - `source=AI_GENERATED`: 직전 `AI_GENERATE_PROBLEM` 잡 결과의 preview를 클라이언트가 그대로 전달 + `aiInteractionId` 첨부 시.
+      operationId: createProblem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProblemCreateRequest' }
+      responses:
+        '201':
+          description: 생성됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ProblemDetail' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /problems/{problemId}:
+    parameters:
+      - $ref: '#/components/parameters/ProblemId'
+    get:
+      tags: [Problems]
+      summary: 문제 단건 조회
+      operationId: getProblem
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ProblemDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+    put:
+      tags: [Problems]
+      summary: 문제 수정 (수동 등록만 허용 — AI_GENERATED 본문 변경 시 source=MANUAL로 전환)
+      operationId: updateProblem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProblemUpdateRequest' }
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ProblemDetail' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+    delete:
+      tags: [Problems]
+      summary: 문제 삭제 (풀이 이력이 있는 문제는 RESTRICT 충돌로 409 가능)
+      operationId: deleteProblem
+      responses:
+        '204':
+          description: 삭제됨
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /problems/ai-generate:
+    post:
+      tags: [Problems, AI]
+      summary: AI 신규 문제 생성 (비동기)
+      description: |
+        Claude(Sonnet)에게 새 문제 본문 + 테스트케이스 생성을 요청한다.
+        결과는 **등록되지 않는 preview** — 사용자가 검토 후 `POST /problems` (source=AI_GENERATED)로 등록.
+        Rate limit: 분당 10회.
+      operationId: aiGenerateProblem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AiGenerateProblemRequest' }
+      responses:
+        '202':
+          description: 잡 접수됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/JobAcceptedAi' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BudgetExceeded' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  # ====================== Tags ======================
+  /tags:
+    get:
+      tags: [Tags]
+      summary: 태그 전체 목록
+      operationId: listTags
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Tag' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Tags]
+      summary: 태그 추가
+      operationId: createTag
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, slug]
+              properties:
+                name: { type: string, maxLength: 60 }
+                slug: { type: string, maxLength: 40, pattern: '^[a-z0-9_-]+$' }
+                description: { type: string, maxLength: 200 }
+      responses:
+        '201':
+          description: 생성됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Tag' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ====================== Attempts ======================
+  /attempts:
+    post:
+      tags: [Attempts]
+      summary: 풀이 제출 (비동기 채점)
+      description: |
+        제출 즉시 `attempt` row가 status=SUBMITTED로 생성되고, `GRADE_ATTEMPT` 잡이 큐에 들어간다.
+        Rate limit: 분당 30회.
+      operationId: submitAttempt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttemptSubmitRequest' }
+      responses:
+        '202':
+          description: 잡 접수됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/JobAcceptedAttempt' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+    get:
+      tags: [Attempts]
+      summary: 풀이 목록 조회
+      operationId: listAttempts
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/Sort'
+        - in: query
+          name: problemId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: status
+          schema: { $ref: '#/components/schemas/AttemptStatus' }
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AttemptSummary' }
+                      meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /attempts/{attemptId}:
+    parameters:
+      - $ref: '#/components/parameters/AttemptId'
+    get:
+      tags: [Attempts]
+      summary: 풀이 단건 조회 (채점 결과 포함)
+      description: hidden 테스트케이스는 stdin/expected/actual 모두 마스킹되어 반환.
+      operationId: getAttempt
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AttemptDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /attempts/{attemptId}/ai-review:
+    parameters:
+      - $ref: '#/components/parameters/AttemptId'
+    post:
+      tags: [AI, Attempts]
+      summary: AI 코드 리뷰 요청 (비동기, status=ACCEPTED인 풀이만)
+      description: Rate limit 분당 10회. 캐시 히트 시에도 동일하게 jobId 반환.
+      operationId: requestAiReview
+      responses:
+        '202':
+          description: 잡 접수됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/JobAcceptedAi' }
+        '400':
+          description: 풀이가 ACCEPTED 상태가 아님
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              examples:
+                notAccepted:
+                  value: { success: false, error: { code: ATTEMPT_NOT_ACCEPTED, message: "정답 풀이만 AI 리뷰를 요청할 수 있습니다" } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BudgetExceeded' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /attempts/{attemptId}/ai-hint:
+    parameters:
+      - $ref: '#/components/parameters/AttemptId'
+    post:
+      tags: [AI, Attempts]
+      summary: 단계적 힌트 요청 (P1)
+      description: |
+        진행 중 풀이에 대해 단계적(1=접근법, 2=자료구조, 3=의사코드 1~2줄) 힌트.
+        정답 코드는 절대 노출 금지. 힌트 사용 시 attempt.used_hint_levels +1 (FSRS 평가에 반영).
+      operationId: requestAiHint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hintLevel]
+              properties:
+                hintLevel: { type: integer, enum: [1, 2, 3] }
+                currentCode: { type: string, maxLength: 100000, description: 호출 시점의 작성 중 코드(선택) }
+      responses:
+        '202':
+          description: 잡 접수됨
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/JobAcceptedAi' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BudgetExceeded' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  # ====================== AI ======================
+  /ai/budget:
+    get:
+      tags: [AI]
+      summary: 오늘의 LLM 예산 현황
+      description: 일일 한도와 사용량을 USD cents로 반환. 대시보드 BudgetWidget에서 사용.
+      operationId: getAiBudget
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AiBudget' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ====================== Review (FSRS) ======================
+  /review/queue:
+    get:
+      tags: [Review]
+      summary: 오늘의 복습 큐 (due_date ≤ now())
+      description: |
+        오버듀(연체) 우선 → 난이도 낮은 카드 → 무작위 셔플. 최대 50장(A2).
+        카드의 `lastCorrectCode`는 응답에 포함하지 않는다(복습 시 노출 금지).
+      operationId: getReviewQueue
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 50 }
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ReviewCardSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /review/cards/{cardId}:
+    parameters:
+      - $ref: '#/components/parameters/CardId'
+    get:
+      tags: [Review]
+      summary: 복습 카드 단건 조회 (이전 코드 숨김 처리)
+      operationId: getReviewCard
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ReviewCardDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /review/cards/{cardId}/rate:
+    parameters:
+      - $ref: '#/components/parameters/CardId'
+    post:
+      tags: [Review]
+      summary: 복습 카드 평가 (FSRS 갱신)
+      description: |
+        4단계 평가(Again/Hard/Good/Easy)를 받아 FSRS로 stability/difficulty/due_date 산출.
+        평가 직전 attempt(있다면)를 결부 가능. 동기 처리(<10ms).
+      operationId: rateReviewCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rating]
+              properties:
+                rating: { $ref: '#/components/schemas/Rating' }
+                attemptId:
+                  type: string
+                  format: uuid
+                  description: 복습 시 다시 푼 풀이 ID(선택)
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ReviewRateResult' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ====================== Dashboard ======================
+  /dashboard/today:
+    get:
+      tags: [Dashboard]
+      summary: 데일리 대시보드 (오늘의 복습/미해결/추천/진척률)
+      description: 단일 호출로 F7 "0클릭 결정" 위젯 전체 데이터 반환.
+      operationId: getDashboardToday
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DashboardToday' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /dashboard/stats:
+    get:
+      tags: [Dashboard]
+      summary: 누적 통계 (정답률, 약점 태그 등) [P1]
+      operationId: getDashboardStats
+      parameters:
+        - in: query
+          name: rangeDays
+          schema: { type: integer, enum: [7, 30, 90], default: 30 }
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/DashboardStats' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ====================== Jobs ======================
+  /jobs/{jobId}:
+    parameters:
+      - in: path
+        name: jobId
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Jobs]
+      summary: 비동기 잡 상태 조회 (폴링)
+      description: |
+        클라이언트는 1s → 2s → 5s 지수 백오프, 전체 타임아웃 60초 (Arch §4.3 + DR-009).
+        - `status=PENDING|RUNNING`: result null, error null
+        - `status=SUCCEEDED`: result에 type별 결과
+        - `status=FAILED`: error.code 검사
+      operationId: getJob
+      responses:
+        '200':
+          description: 성공
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/JobStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+# ---------------------------------------------------------------------------
+# Components
+# ---------------------------------------------------------------------------
+components:
+  securitySchemes:
+    accessCookie:
+      type: apiKey
+      in: cookie
+      name: access_token
+      description: HttpOnly + Secure + SameSite=Lax. Access JWT 15분.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
+      description: HttpOnly + Secure + SameSite=Lax + Path=/api/auth/refresh. 7일.
+
+  # ----- Common parameters -----
+  parameters:
+    Page:
+      in: query
+      name: page
+      schema: { type: integer, minimum: 0, default: 0 }
+    Size:
+      in: query
+      name: size
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Sort:
+      in: query
+      name: sort
+      description: '`field,asc|desc` 형식. 다중 정렬은 `sort=a,desc&sort=b,asc`.'
+      schema:
+        type: array
+        items: { type: string }
+      style: form
+      explode: true
+    ProblemId:
+      in: path
+      name: problemId
+      required: true
+      schema: { type: string, format: uuid }
+    AttemptId:
+      in: path
+      name: attemptId
+      required: true
+      schema: { type: string, format: uuid }
+    CardId:
+      in: path
+      name: cardId
+      required: true
+      schema: { type: string, format: uuid }
+
+  # ----- Common responses -----
+  responses:
+    Unauthorized:
+      description: 인증 필요
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value: { success: false, error: { code: AUTH_REQUIRED, message: "인증이 필요합니다" } }
+    Forbidden:
+      description: 권한 없음
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value: { success: false, error: { code: AUTH_FORBIDDEN, message: "권한이 없습니다" } }
+    NotFound:
+      description: 리소스 없음
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value: { success: false, error: { code: PROBLEM_NOT_FOUND, message: "리소스를 찾을 수 없습니다" } }
+    Conflict:
+      description: 충돌 (중복 생성, 참조 무결성 등)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value: { success: false, error: { code: CONFLICT, message: "리소스 상태가 충돌합니다" } }
+    ValidationError:
+      description: 요청 본문 검증 실패
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value:
+                success: false
+                error:
+                  code: VALIDATION_ERROR
+                  message: "요청 본문 검증에 실패했습니다"
+                  details:
+                    fields:
+                      email: "유효하지 않은 이메일 형식"
+    RateLimited:
+      description: 호출 한도 초과
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: 재시도까지 남은 초
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value: { success: false, error: { code: RATE_LIMITED, message: "요청 한도를 초과했습니다" } }
+    BudgetExceeded:
+      description: 일일 LLM 예산 초과
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          examples:
+            default:
+              value:
+                success: false
+                error:
+                  code: LLM_BUDGET_EXCEEDED
+                  message: "오늘의 AI 사용 예산을 모두 사용했습니다"
+                  details: { resetAt: "2026-05-21T00:00:00+09:00" }
+
+  # ----- Schemas -----
+  schemas:
+    # === Envelope ===
+    SuccessEnvelope:
+      type: object
+      required: [success, data]
+      properties:
+        success: { const: true }
+        data: {}
+        meta: { type: object }
+
+    ErrorResponse:
+      type: object
+      required: [success, error]
+      properties:
+        success: { const: false }
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: |
+                에러 코드 enum:
+                - AUTH_REQUIRED (401)
+                - AUTH_INVALID_CREDENTIALS (401)
+                - AUTH_REFRESH_INVALID (401)
+                - AUTH_FORBIDDEN (403)
+                - VALIDATION_ERROR (400)
+                - PROBLEM_NOT_FOUND (404)
+                - ATTEMPT_NOT_FOUND (404)
+                - REVIEW_CARD_NOT_FOUND (404)
+                - JOB_NOT_FOUND (404)
+                - TAG_NOT_FOUND (404)
+                - ATTEMPT_NOT_ACCEPTED (400)
+                - CONFLICT (409)
+                - RATE_LIMITED (429)
+                - LLM_BUDGET_EXCEEDED (402)
+                - JOB_FAILED (200 — Job 응답 내부)
+                - SANDBOX_UNAVAILABLE (503)
+                - INTERNAL_ERROR (500)
+            message: { type: string }
+            details:
+              type: object
+              additionalProperties: true
+
+    PaginationMeta:
+      type: object
+      required: [page, size, total]
+      properties:
+        page: { type: integer, minimum: 0 }
+        size: { type: integer, minimum: 1 }
+        total: { type: integer, minimum: 0 }
+        sort:
+          type: array
+          items: { type: string }
+
+    # === Enums ===
+    Difficulty:
+      type: string
+      enum: [EASY, MEDIUM, HARD]
+    ProblemSource:
+      type: string
+      enum: [MANUAL, AI_GENERATED, IMPORTED]
+    Language:
+      type: string
+      enum: [python, java, javascript]
+    AttemptStatus:
+      type: string
+      enum: [SUBMITTED, JUDGING, ACCEPTED, WRONG_ANSWER, TIME_LIMIT, MEMORY_LIMIT, RUNTIME_ERROR, COMPILE_ERROR, SYSTEM_ERROR]
+    ReviewState:
+      type: string
+      enum: [NEW, LEARNING, REVIEW, RELEARNING]
+    Rating:
+      type: string
+      enum: [AGAIN, HARD, GOOD, EASY]
+    JobType:
+      type: string
+      enum: [GRADE_ATTEMPT, AI_REVIEW, AI_HINT, AI_GENERATE_PROBLEM]
+    JobStatusEnum:
+      type: string
+      enum: [PENDING, RUNNING, SUCCEEDED, FAILED]
+    AiInteractionType:
+      type: string
+      enum: [REVIEW, HINT, GENERATE]
+
+    # === Auth/User ===
+    LoginSuccess:
+      allOf:
+        - $ref: '#/components/schemas/SuccessEnvelope'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [user]
+              properties:
+                user: { $ref: '#/components/schemas/UserProfile' }
+
+    UserProfile:
+      type: object
+      required: [id, email, displayName, timezone]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        displayName: { type: string }
+        timezone: { type: string, example: 'Asia/Seoul' }
+        llmDailyBudgetCents: { type: integer, description: 일일 LLM 예산 (cents) }
+        createdAt: { type: string, format: date-time }
+
+    # === Problem ===
+    Tag:
+      type: object
+      required: [id, name, slug]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        description: { type: string, nullable: true }
+
+    PublicTestCase:
+      description: 공개(hidden=false) 테스트케이스만 노출. hidden 케이스는 절대 응답에 포함되지 않는다.
+      type: object
+      required: [stdin, expectedStdout, weight]
+      properties:
+        stdin: { type: string }
+        expectedStdout: { type: string }
+        weight: { type: integer, default: 1 }
+        label: { type: string, nullable: true }
+
+    HiddenTestSummary:
+      description: hidden 테스트케이스의 갯수·총 가중치만 공개. 내용은 노출하지 않는다.
+      type: object
+      required: [count, totalWeight]
+      properties:
+        count: { type: integer, minimum: 0 }
+        totalWeight: { type: integer, minimum: 0 }
+
+    ProblemSummary:
+      type: object
+      required: [id, title, difficulty, source, tags, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        source: { $ref: '#/components/schemas/ProblemSource' }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+        userBestStatus:
+          $ref: '#/components/schemas/AttemptStatus'
+          description: 현재 사용자의 베스트 풀이 상태(없으면 null)
+          nullable: true
+        hasReviewCard: { type: boolean, description: 사용자가 이 문제로 카드를 가지고 있는지 }
+        createdAt: { type: string, format: date-time }
+
+    ProblemDetail:
+      type: object
+      required: [id, title, descriptionMd, difficulty, source, languageHints,
+                 publicTestCases, hiddenTestSummary, timeLimitMs, memoryLimitKb,
+                 tags, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        descriptionMd: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        source: { $ref: '#/components/schemas/ProblemSource' }
+        languageHints:
+          type: array
+          items: { $ref: '#/components/schemas/Language' }
+        publicTestCases:
+          type: array
+          items: { $ref: '#/components/schemas/PublicTestCase' }
+        hiddenTestSummary:
+          $ref: '#/components/schemas/HiddenTestSummary'
+        timeLimitMs: { type: integer }
+        memoryLimitKb: { type: integer }
+        constraintsMd: { type: string, nullable: true }
+        expectedComplexity: { type: string, nullable: true }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+        aiGenerationId:
+          type: string
+          format: uuid
+          nullable: true
+          description: source=AI_GENERATED일 때 결부된 ai_interaction.id
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    TestCaseInput:
+      type: object
+      required: [stdin, expectedStdout]
+      properties:
+        stdin: { type: string }
+        expectedStdout: { type: string }
+        hidden: { type: boolean, default: false }
+        weight: { type: integer, default: 1, minimum: 1 }
+        label: { type: string }
+
+    ProblemCreateRequest:
+      type: object
+      required: [title, descriptionMd, difficulty, source, testCases]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        descriptionMd: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        source: { $ref: '#/components/schemas/ProblemSource' }
+        languageHints:
+          type: array
+          items: { $ref: '#/components/schemas/Language' }
+          default: [python, java, javascript]
+        testCases:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/TestCaseInput' }
+        timeLimitMs: { type: integer, minimum: 100, maximum: 60000, default: 5000 }
+        memoryLimitKb: { type: integer, minimum: 16384, maximum: 1048576, default: 262144 }
+        constraintsMd: { type: string }
+        expectedComplexity: { type: string }
+        tagSlugs:
+          type: array
+          items: { type: string }
+          description: 연결할 태그 slug 배열
+        aiInteractionId:
+          type: string
+          format: uuid
+          description: source=AI_GENERATED일 때 직전 AI_GENERATE_PROBLEM 잡의 결과 id를 첨부
+
+    ProblemUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ProblemCreateRequest'
+
+    AiGenerateProblemRequest:
+      type: object
+      required: [tagSlugs, difficulty]
+      properties:
+        tagSlugs:
+          type: array
+          minItems: 1
+          items: { type: string }
+          description: 대상 알고리즘 태그(예 ['dp'])
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        language:
+          $ref: '#/components/schemas/Language'
+          description: 권장 풀이 언어(선택, 프롬프트 힌트용)
+        avoidTitles:
+          type: array
+          items: { type: string }
+          description: 회피할 기존 문제 제목 목록 (중복 방지)
+
+    # === Attempt ===
+    AttemptSubmitRequest:
+      type: object
+      required: [problemId, language, code]
+      properties:
+        problemId: { type: string, format: uuid }
+        language: { $ref: '#/components/schemas/Language' }
+        code: { type: string, minLength: 1, maxLength: 100000 }
+        reviewCardId:
+          type: string
+          format: uuid
+          nullable: true
+          description: 복습 큐에서 풀이 시 카드 ID 결부 (선택)
+
+    AttemptSummary:
+      type: object
+      required: [id, problemId, language, status, submittedAt]
+      properties:
+        id: { type: string, format: uuid }
+        problemId: { type: string, format: uuid }
+        problemTitle: { type: string }
+        language: { $ref: '#/components/schemas/Language' }
+        status: { $ref: '#/components/schemas/AttemptStatus' }
+        verdictSummary: { type: string, nullable: true }
+        passedCases: { type: integer, nullable: true }
+        totalCases: { type: integer, nullable: true }
+        runtimeMsMax: { type: integer, nullable: true }
+        memoryKbMax: { type: integer, nullable: true }
+        usedHintLevels: { type: integer, minimum: 0, maximum: 3 }
+        submittedAt: { type: string, format: date-time }
+        judgedAt: { type: string, format: date-time, nullable: true }
+
+    AttemptCaseResult:
+      type: object
+      required: [index, verdict, runtimeMs, memoryKb, hidden]
+      properties:
+        index: { type: integer }
+        verdict:
+          type: string
+          enum: [AC, WA, TLE, MLE, RE]
+        runtimeMs: { type: integer }
+        memoryKb: { type: integer }
+        hidden: { type: boolean }
+        stdinPreview:
+          type: string
+          description: hidden=true이면 빈 문자열로 마스킹
+        expectedStdoutPreview:
+          type: string
+          description: hidden=true이면 빈 문자열로 마스킹
+        actualStdoutPreview:
+          type: string
+          description: hidden=true이면 빈 문자열로 마스킹
+        stderrPreview: { type: string }
+        truncated: { type: boolean, default: false }
+
+    AttemptDetail:
+      allOf:
+        - $ref: '#/components/schemas/AttemptSummary'
+        - type: object
+          properties:
+            code: { type: string }
+            judgeResult:
+              type: object
+              nullable: true
+              required: [cases]
+              properties:
+                compileLog: { type: string }
+                cases:
+                  type: array
+                  items: { $ref: '#/components/schemas/AttemptCaseResult' }
+                judgeVersion: { type: string }
+            aiReviewInteractionId:
+              type: string
+              format: uuid
+              nullable: true
+              description: 이 풀이에 대한 가장 최근 AI 리뷰의 id (있다면)
+
+    # === AI ===
+    AiBudget:
+      type: object
+      required: [dailyLimitCents, usedCents, remainingCents, percentUsed, resetAt, available]
+      properties:
+        dailyLimitCents: { type: integer }
+        usedCents: { type: integer }
+        remainingCents: { type: integer }
+        percentUsed: { type: number, format: float, minimum: 0, maximum: 200 }
+        available: { type: boolean, description: 호출 가능 여부 (100% 이상이면 false) }
+        resetAt: { type: string, format: date-time, description: 다음 일일 초기화 시각(Asia/Seoul 자정) }
+
+    AiReviewResult:
+      type: object
+      required: [complexity, improvements, variants]
+      properties:
+        complexity:
+          type: object
+          properties:
+            time: { type: string, example: "O(N log N)" }
+            space: { type: string, example: "O(N)" }
+        improvements:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            properties:
+              title: { type: string }
+              detailMd: { type: string }
+        variants:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            properties:
+              title: { type: string }
+              difficulty: { $ref: '#/components/schemas/Difficulty' }
+              reason: { type: string }
+
+    AiHintResult:
+      type: object
+      required: [level, text]
+      properties:
+        level: { type: integer, enum: [1, 2, 3] }
+        text:
+          type: string
+          maxLength: 600
+          description: 1=접근법 카테고리, 2=핵심 자료구조, 3=의사코드 1~2줄. 정답 코드 금지.
+
+    AiGenerateResultPreview:
+      type: object
+      description: |
+        AI_GENERATE_PROBLEM 잡 결과. **등록되지 않은** preview.
+        사용자 승인 후 POST /problems(source=AI_GENERATED, aiInteractionId)로 등록.
+      required: [title, descriptionMd, difficulty, examples, hiddenTestSummary]
+      properties:
+        title: { type: string }
+        descriptionMd: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        languageHints:
+          type: array
+          items: { $ref: '#/components/schemas/Language' }
+        examples:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/PublicTestCase' }
+        hiddenTestSummary:
+          $ref: '#/components/schemas/HiddenTestSummary'
+        constraintsMd: { type: string }
+        expectedComplexity: { type: string }
+        suggestedTagSlugs:
+          type: array
+          items: { type: string }
+
+    # === Review (FSRS) ===
+    ReviewCardSummary:
+      type: object
+      required: [cardId, problemId, problemTitle, difficulty, state, dueDate]
+      properties:
+        cardId: { type: string, format: uuid }
+        problemId: { type: string, format: uuid }
+        problemTitle: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        state: { $ref: '#/components/schemas/ReviewState' }
+        stability: { type: number, format: double }
+        fsrsDifficulty: { type: number, format: double, description: FSRS D (1.0~10.0) }
+        lapses: { type: integer }
+        reps: { type: integer }
+        dueDate: { type: string, format: date-time }
+        lastReview: { type: string, format: date-time, nullable: true }
+        overdueDays: { type: number, format: double, description: 양수이면 연체일 }
+
+    ReviewCardDetail:
+      allOf:
+        - $ref: '#/components/schemas/ReviewCardSummary'
+        - type: object
+          properties:
+            problem: { $ref: '#/components/schemas/ProblemDetail' }
+            # 카드의 lastCorrectCode는 응답에 포함하지 않는다 (복습 시 코드 숨김 정책).
+
+    ReviewRateResult:
+      type: object
+      required: [cardId, newState, newStability, newDifficulty, dueDate, lapses, reps]
+      properties:
+        cardId: { type: string, format: uuid }
+        newState: { $ref: '#/components/schemas/ReviewState' }
+        newStability: { type: number, format: double }
+        newDifficulty: { type: number, format: double }
+        dueDate: { type: string, format: date-time }
+        scheduledDays: { type: number, format: double, description: 이번 평가로 산출한 다음 간격(일) }
+        lapses: { type: integer }
+        reps: { type: integer }
+
+    # === Dashboard ===
+    DashboardToday:
+      type: object
+      required: [todayQueue, yesterdayUnsolved, recommendedNew, progress, budget]
+      properties:
+        todayQueue:
+          type: object
+          properties:
+            totalDue: { type: integer }
+            preview:
+              type: array
+              maxItems: 5
+              items: { $ref: '#/components/schemas/ReviewCardSummary' }
+        yesterdayUnsolved:
+          type: array
+          items: { $ref: '#/components/schemas/ProblemSummary' }
+        recommendedNew:
+          type: array
+          maxItems: 3
+          items:
+            type: object
+            properties:
+              problem: { $ref: '#/components/schemas/ProblemSummary' }
+              reason: { type: string, description: 추천 이유 (약점 태그, 난이도 적합 등) }
+        progress:
+          type: object
+          properties:
+            solvedToday: { type: integer }
+            reviewedToday: { type: integer }
+            streakDays: { type: integer }
+            goalMinutes: { type: integer, nullable: true }
+            elapsedMinutes: { type: integer, nullable: true }
+        budget: { $ref: '#/components/schemas/AiBudget' }
+
+    DashboardStats:
+      type: object
+      required: [rangeDays, totalSolved, accuracy, tagHeatmap, weakTagsTop3]
+      properties:
+        rangeDays: { type: integer }
+        totalSolved: { type: integer }
+        accuracy: { type: number, format: float, description: 0.0~1.0 }
+        avgRuntimeMs: { type: integer }
+        tagHeatmap:
+          type: array
+          items:
+            type: object
+            properties:
+              tag: { $ref: '#/components/schemas/Tag' }
+              attempts: { type: integer }
+              acceptedRate: { type: number, format: float }
+        weakTagsTop3:
+          type: array
+          maxItems: 3
+          items:
+            type: object
+            properties:
+              tag: { $ref: '#/components/schemas/Tag' }
+              acceptedRate: { type: number, format: float }
+              recommendedProblems:
+                type: array
+                maxItems: 5
+                items: { $ref: '#/components/schemas/ProblemSummary' }
+
+    # === Job ===
+    JobAcceptedAttempt:
+      type: object
+      required: [jobId, attemptId, statusUrl]
+      properties:
+        jobId: { type: string, format: uuid }
+        attemptId: { type: string, format: uuid }
+        statusUrl: { type: string, example: "/api/jobs/123e..." }
+
+    JobAcceptedAi:
+      type: object
+      required: [jobId, statusUrl]
+      properties:
+        jobId: { type: string, format: uuid }
+        statusUrl: { type: string }
+
+    JobStatus:
+      type: object
+      required: [jobId, type, status, createdAt]
+      properties:
+        jobId: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/JobType' }
+        status: { $ref: '#/components/schemas/JobStatusEnum' }
+        attemptCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        completedAt: { type: string, format: date-time, nullable: true }
+        result:
+          description: |
+            성공 시 type별 스키마:
+            - GRADE_ATTEMPT → AttemptSummary
+            - AI_REVIEW → { aiInteractionId, review: AiReviewResult }
+            - AI_HINT → { aiInteractionId, hint: AiHintResult, usedHintLevels }
+            - AI_GENERATE_PROBLEM → { aiInteractionId, preview: AiGenerateResultPreview }
+          oneOf:
+            - $ref: '#/components/schemas/AttemptSummary'
+            - type: object
+              properties:
+                aiInteractionId: { type: string, format: uuid }
+                review: { $ref: '#/components/schemas/AiReviewResult' }
+            - type: object
+              properties:
+                aiInteractionId: { type: string, format: uuid }
+                hint: { $ref: '#/components/schemas/AiHintResult' }
+                usedHintLevels: { type: integer }
+            - type: object
+              properties:
+                aiInteractionId: { type: string, format: uuid }
+                preview: { $ref: '#/components/schemas/AiGenerateResultPreview' }
+          nullable: true
+        error:
+          type: object
+          nullable: true
+          properties:
+            code:
+              type: string
+              description: |
+                AI_TIMEOUT | AI_RATE_LIMIT | AI_PROVIDER_ERROR | AI_BUDGET_EXCEEDED |
+                SANDBOX_UNAVAILABLE | SANDBOX_TIMEOUT | INVALID_PAYLOAD | INTERNAL_ERROR
+            message: { type: string }
+
+# ---------------------------------------------------------------------------
+# Global security (모든 엔드포인트 기본; /auth/login에서 비활성화)
+# ---------------------------------------------------------------------------
+security:
+  - accessCookie: []

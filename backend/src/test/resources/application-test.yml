@@ -1,0 +1,25 @@
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+app:
+  jwt:
+    secret: test-secret-which-is-at-least-32-bytes-long-for-hs256-ok
+    cookie-secure: false
+  ai:
+    provider: mock
+  sandbox:
+    base-url: http://localhost:9999
+  jobs:
+    grade-poll-delay-ms: 999999
+    ai-poll-delay-ms: 999999
+
+logging:
+  level:
+    org.testcontainers: WARN
+    com.github.dockerjava: WARN

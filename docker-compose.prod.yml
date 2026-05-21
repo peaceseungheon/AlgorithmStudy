@@ -1,0 +1,67 @@
+# 운영 오버라이드. base(docker-compose.yml) 위에 겹쳐 적용한다.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# 차이점 (architecture §6.2):
+#   - Caddy 가 TLS 엣지(80/443). FE 정적 자산 서빙 + /api 프록시 → Caddy가 담당.
+#   - frontend(nginx)는 외부 포트 미노출 (Caddy 뒤에서 정적 서빙만).
+#   - backend/postgres/sandbox 외부 포트 미노출 (내부 네트워크 only).
+#   - 비밀은 docker secrets 파일 마운트 (env 직접 노출 금지).
+#   - cookie-secure=true (application-prod.yml), SPRING_PROFILES_ACTIVE=prod.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: algostudy-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+      - frontend
+    restart: unless-stopped
+    networks:
+      - app-net
+
+  backend:
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-algostudy}
+      DB_USER: ${POSTGRES_USER:-algo}
+      # 운영: secret 파일을 가리키도록 *_FILE 사용 권장. 단순화를 위해 env 유지 시 .env 보안 관리.
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in prod}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in prod}
+      SANDBOX_URL: http://sandbox-runner:8081
+      AI_PROVIDER: ${AI_PROVIDER:-real}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY must be set in prod}
+      AI_DAILY_BUDGET_CENTS: ${AI_DAILY_BUDGET_CENTS:-500}
+    ports: !reset []
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.5"
+
+  postgres:
+    ports: !reset []
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-algostudy}
+      POSTGRES_USER: ${POSTGRES_USER:-algo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in prod}
+
+  sandbox-runner:
+    ports: !reset []
+
+  frontend:
+    # Caddy 뒤에서만 접근. 외부 포트 제거.
+    ports: !reset []
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,71 @@
+spring:
+  application:
+    name: algostudy-backend
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:dev}
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/algostudy}
+    username: ${DB_USER:algo}
+    password: ${DB_PASSWORD:algo}
+    hikari:
+      maximum-pool-size: 10
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+        format_sql: false
+    open-in-view: false
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
+
+server:
+  port: 8080
+  servlet:
+    context-path: /api
+  forward-headers-strategy: framework
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:dev-secret-please-override-in-prod-min-32-bytes-ok-fine}
+    access-token-minutes: 15
+    refresh-token-days: 7
+    cookie-secure: false
+    cookie-domain: ""
+  sandbox:
+    base-url: ${SANDBOX_URL:http://localhost:8081}
+    timeout-seconds: 30
+  ai:
+    provider: ${AI_PROVIDER:mock}
+    anthropic-api-key: ${ANTHROPIC_API_KEY:}
+    anthropic-base-url: ${ANTHROPIC_BASE_URL:https://api.anthropic.com}
+    model-primary: claude-sonnet-4-6
+    model-secondary: claude-haiku-4-5-20251001
+    daily-budget-cents: ${AI_DAILY_BUDGET_CENTS:500}
+  jobs:
+    grade-poll-delay-ms: 500
+    ai-poll-delay-ms: 1000
+    lease-seconds: 60
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: when-authorized
+
+logging:
+  level:
+    root: INFO
+    app: DEBUG
+    org.springframework.security: INFO

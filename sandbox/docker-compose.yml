@@ -1,0 +1,58 @@
+# sandbox 서비스 fragment.
+# 루트 docker-compose 에 include 하거나, 본 파일에서 `docker compose -f sandbox/docker-compose.yml up` 으로 단독 실행.
+#
+# 사용법:
+#   1) ./sandbox/scripts/build-images.sh  (또는 windows: build-images.ps1) — 언어 이미지 사전 빌드
+#   2) DOCKER_GID=$(getent group docker | cut -d: -f3) docker compose -f sandbox/docker-compose.yml up --build
+#
+# 운영 통합 시:
+#   - 루트 compose 의 backend 서비스가 SANDBOX_URL=http://sandbox-runner:8081 로 호출
+#   - 외부 publish (ports:) 는 운영에서 제거하고 expose: ["8081"] 로 내부 노출만 유지
+
+services:
+  sandbox-runner:
+    build:
+      context: ./runner
+      dockerfile: Dockerfile
+    image: algostudy-sandbox-runner:latest
+    container_name: algostudy-sandbox-runner
+    environment:
+      SANDBOX_MAX_CONCURRENT: "1"
+      SANDBOX_DEFAULT_TIME_LIMIT_MS: "2000"
+      SANDBOX_DEFAULT_MEM_KB: "262144"
+      SANDBOX_OUTPUT_LIMIT_BYTES: "65536"
+      SANDBOX_JUDGE_VERSION: "sandbox-runner-1.0.0+py3.12"
+      LOG_LEVEL: "INFO"
+    volumes:
+      # ★ Docker socket 마운트는 본 서비스에만. Spring 백엔드에는 절대 주지 않는다.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # 호스트의 docker 그룹 GID를 주입해 sandbox-runner non-root user가 socket 접근 가능하도록.
+    # 환경변수 DOCKER_GID 가 없으면 기본 999.
+    group_add:
+      - "${DOCKER_GID:-999}"
+    user: "1000:1000"
+    # 본 컨테이너 자체에도 보수적 리소스 제한.
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.5"
+    # 외부 접근은 dev 전용. 운영에서는 ports 제거하고 expose 만 사용.
+    ports:
+      - "8081:8081"
+    # 본 컨테이너는 외부망에 나갈 필요 없음(이미지는 미리 빌드됨).
+    # 단, /var/run/docker.sock 으로 띄우는 user-code 컨테이너는 default 의 docker
+    # 네트워크와 무관하게 --network=none 으로 격리됨.
+    networks:
+      - sandbox-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  sandbox-net:
+    driver: bridge

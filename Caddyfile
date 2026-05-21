@@ -1,0 +1,41 @@
+# AlgoStudy 운영 리버스 프록시 (DR-005).
+#
+# SITE_ADDRESS 환경변수로 도메인 지정. 도메인 사용 시 Let's Encrypt 자동 HTTPS.
+#   - 도메인 예: SITE_ADDRESS=algostudy.example.com
+#   - 로컬/IP 테스트: SITE_ADDRESS=:80 (TLS 없이 HTTP)
+#
+# 라우팅:
+#   /api/*  → backend:8080  (Spring, context-path 가 이미 /api 이므로 경로 보존)
+#   그 외   → frontend:80   (nginx 가 SPA 정적 자산 서빙)
+
+{$SITE_ADDRESS} {
+	encode gzip zstd
+
+	# API 는 Spring 으로. Spring server.servlet.context-path=/api 라 경로 그대로 전달.
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+
+	# actuator 헬스 등 운영용 경로도 backend 로 (선택).
+	handle /actuator/* {
+		reverse_proxy backend:8080
+	}
+
+	# 나머지는 프론트엔드(nginx)가 SPA fallback 포함 서빙.
+	handle {
+		reverse_proxy frontend:80
+	}
+
+	header {
+		# 기본 보안 헤더.
+		-Server
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
