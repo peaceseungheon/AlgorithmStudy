@@ -26,11 +26,10 @@ services:
     volumes:
       # ★ Docker socket 마운트는 본 서비스에만. Spring 백엔드에는 절대 주지 않는다.
       - /var/run/docker.sock:/var/run/docker.sock
-    # 호스트의 docker 그룹 GID를 주입해 sandbox-runner non-root user가 socket 접근 가능하도록.
-    # 환경변수 DOCKER_GID 가 없으면 기본 999.
-    group_add:
-      - "${DOCKER_GID:-999}"
-    user: "1000:1000"
+    # user / group_add 는 지정하지 않는다.
+    # /entrypoint.sh 가 root 로 시작해 docker.sock 의 실제 GID 를 stat 으로 읽어
+    # runner(uid 1000) 에 해당 그룹을 부여한 뒤 gosu 로 runner 강등 실행한다.
+    # (Linux: docker 그룹 GID, Docker Desktop/WSL2: 보통 root(0))
     # 본 컨테이너 자체에도 보수적 리소스 제한.
     deploy:
       resources:

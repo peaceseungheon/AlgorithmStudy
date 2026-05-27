@@ -9,8 +9,9 @@
 #   2) ./sandbox/scripts/build-images.sh   (언어 채점 이미지 사전 빌드 — 1회)
 #
 # 실행:
-#   Linux: DOCKER_GID=$(getent group docker | cut -d: -f3) docker compose up --build
-#   Windows(Docker Desktop): docker compose up --build   (DOCKER_GID 기본 999)
+#   docker compose up --build
+#   (sandbox-runner/entrypoint.sh 가 런타임에 docker.sock GID 를 stat 해 runner 에게 부여하므로
+#    Linux / Docker Desktop 어디서나 DOCKER_GID 등 환경변수 설정 불필요.)
 #
 # 접속: http://localhost:5173 (frontend)  /  http://localhost:8080/api (backend 직접)
 
@@ -86,9 +87,9 @@ services:
     volumes:
       # ★ Docker socket 마운트는 sandbox-runner 에만. backend 에는 절대 주지 않는다 (DR-004).
       - /var/run/docker.sock:/var/run/docker.sock
-    group_add:
-      - "${DOCKER_GID:-999}"
-    user: "1000:1000"
+    # user / group_add 는 지정하지 않는다.
+    # /entrypoint.sh 가 root 로 시작해 docker.sock 의 실제 GID 를 stat 한 뒤
+    # runner(uid 1000) 에 해당 그룹을 부여하고 gosu 로 강등 실행한다.
     deploy:
       resources:
         limits:
