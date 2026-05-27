@@ -109,13 +109,11 @@ algostudy-sandbox-javascript:latest
 ### 4.2 sandbox-runner 기동
 
 ```bash
-# Linux: docker 그룹 GID 자동 주입
-DOCKER_GID=$(getent group docker | cut -d: -f3) \
-    docker compose -f sandbox/docker-compose.yml up --build
-
-# Windows (Docker Desktop): DOCKER_GID 미설정 시 기본 999 사용
 docker compose -f sandbox/docker-compose.yml up --build
 ```
+
+`runner/entrypoint.sh` 가 컨테이너 안에서 `/var/run/docker.sock` 의 실제 GID 를 stat 해 runner 유저(uid 1000)에게 그 그룹 권한을 부여한 뒤 gosu 로 강등 실행한다.
+따라서 Linux / Docker Desktop(Windows·Mac) 모두 별도 환경변수(`DOCKER_GID`) 설정이 필요 없다.
 
 확인:
 ```bash
