@@ -1,10 +1,10 @@
 -- dev-only seed: 1 user + 10 problems
--- bcrypt('algostudy-dev', cost=12) — placeholder hash satisfies length check (>=60).
+-- Login: dev@algostudy.local / algostudy-dev  (bcrypt cost=12)
 INSERT INTO users (id, email, password_hash, display_name)
 VALUES (
   '00000000-0000-0000-0000-000000000001',
   'dev@algostudy.local',
-  '$2a$12$qg8h0bO9DQ7pYbXY8eVqsuJqBVfQ2YN5kCgY6Hk3qQ3vO9NlW3M3y',
+  '$2b$12$zqXO.iD65aXP54MOOH6UjueqqTgSo6gxlt.8w9hU6vc8fGttblUSu',
   'AlgoStudy Dev'
 ) ON CONFLICT (id) DO NOTHING;
 
