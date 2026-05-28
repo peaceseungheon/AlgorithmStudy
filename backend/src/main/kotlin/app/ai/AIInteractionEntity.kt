@@ -5,7 +5,9 @@ import jakarta.persistence.Column
 import jakarta.persistence.Entity
 import jakarta.persistence.Id
 import jakarta.persistence.Table
+import org.hibernate.annotations.JdbcTypeCode
 import org.hibernate.annotations.Type
+import org.hibernate.type.SqlTypes
 import java.time.OffsetDateTime
 import java.util.UUID
 
@@ -37,6 +39,9 @@ class AIInteractionEntity(
     @Column(name = "attempt_id")
     var attemptId: UUID? = null,
 
+    // DB 컬럼이 CHAR(64) (SHA-256 hex 고정 길이). String 기본 JDBC 매핑은 VARCHAR 이므로
+    // @JdbcTypeCode(SqlTypes.CHAR) 로 JDBC 타입을 CHAR 로 명시 (validate 통과 조건).
+    @JdbcTypeCode(SqlTypes.CHAR)
     @Column(name = "cache_key", nullable = false, length = 64)
     var cacheKey: String,
 
