@@ -3,8 +3,6 @@ package app.job
 import io.hypersistence.utils.hibernate.type.json.JsonBinaryType
 import jakarta.persistence.Column
 import jakarta.persistence.Entity
-import jakarta.persistence.GeneratedValue
-import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
 import org.hibernate.annotations.Type
@@ -20,7 +18,8 @@ class Job(
     @Id
     var id: UUID = UUID.randomUUID(),
 
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    // DB 의 BIGSERIAL 컬럼이 INSERT 시 자동 채움. insertable=false 로 Hibernate 는 손대지 않음.
+    // (@GeneratedValue 는 @Id 필드에만 허용되므로 사용 금지 — Hibernate 6 strict.)
     @Column(nullable = false, insertable = false, updatable = false)
     var seq: Long? = null,
 
