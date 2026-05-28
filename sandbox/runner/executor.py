@@ -22,6 +22,7 @@ from typing import Iterator
 import docker
 from docker.errors import APIError, ContainerError, ImageNotFound, NotFound
 from docker.models.containers import Container
+from docker.types import Mount
 
 from languages import LanguageSpec, get_language_spec
 from models import (
@@ -198,7 +199,11 @@ class SandboxExecutor:
                 detach=True,
                 network_mode="none",
                 read_only=True,
-                tmpfs={"/sandbox": "rw,size=64m,mode=1777,noexec=false"},
+                # tmpfs is only mounted on container start, so put_archive() before
+                # start would hit the read-only rootfs. An anonymous volume is
+                # mounted at create-time, so we can inject the source before start
+                # and the volume is removed alongside the container (v=True below).
+                mounts=[Mount(target="/sandbox", source=None, type="volume", read_only=False)],
                 mem_limit=f"{limits.memory_limit_kb}k",
                 memswap_limit=f"{limits.memory_limit_kb}k",
                 cpu_period=100_000,
@@ -207,7 +212,12 @@ class SandboxExecutor:
                 user="1000:1000",
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges:true"],
-                ulimits=[docker.types.Ulimit(name="nofile", soft=64, hard=64)],
+                ulimits=[
+                    docker.types.Ulimit(name="nofile", soft=64, hard=64),
+                    # Cap individual file size to 64 MiB so a runaway program
+                    # cannot exhaust host disk via the anonymous volume.
+                    docker.types.Ulimit(name="fsize", soft=64 * 1024 * 1024, hard=64 * 1024 * 1024),
+                ],
                 environment={
                     "PYTHONUNBUFFERED": "1",
                     "PYTHONIOENCODING": "utf-8",
@@ -277,7 +287,8 @@ class SandboxExecutor:
         finally:
             if container is not None:
                 try:
-                    container.remove(force=True)
+                    # v=True removes the anonymous volume mounted at /sandbox.
+                    container.remove(force=True, v=True)
                 except Exception:
                     pass
 
