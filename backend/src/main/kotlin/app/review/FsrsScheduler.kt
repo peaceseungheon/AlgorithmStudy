@@ -40,9 +40,12 @@ data class ScheduledCard(
 @Component
 class FsrsScheduler {
 
+    // NEW-state placeholder until the first rating. DB CHECK requires
+    // difficulty BETWEEN 1.0 AND 10.0 (V1__init.sql), so we seed the FSRS
+    // mid-point (5.0). initialSchedule() recomputes difficulty on first rate.
     fun newCard(now: Instant): ScheduledCard = ScheduledCard(
         stability = 0.0,
-        difficulty = 0.0,
+        difficulty = 5.0,
         state = CardState.NEW,
         lapses = 0,
         reps = 0,
