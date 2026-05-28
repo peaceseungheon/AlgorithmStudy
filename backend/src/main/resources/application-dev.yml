@@ -1,6 +1,8 @@
 spring:
   flyway:
     locations: classpath:db/migration,classpath:db/seed
+    # dev seed (db/seed/V99...) is mutable; skip checksum validation so password/seed edits don't block boot.
+    validate-on-migrate: false
 
 app:
   jwt:
